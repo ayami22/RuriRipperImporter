@@ -256,10 +256,14 @@ class _Materialisation:
         names = {bone.index: made[bone.index].name for bone in skeleton.bones}
         bpy.ops.object.mode_set(mode="OBJECT")
 
-        # The frame the whole statement sits in, which every root states alike:
-        # a skinned mesh is baked to the rig's own rest inside that frame, so the
-        # rig object carries the frame and the mesh carries nothing.
-        frame = next(iter(self.statement.roots), None)
+        # A selection can contain rigs with different authored root scales.
+        # Skinned vertices are already in rig space, so only the rig carries its frame.
+        roots = self.statement.roots
+        nodes = self.statement.nodes
+        frame = next((root for root in roots if 0 <= root.node < len(nodes)
+                      and nodes[root.node].skeleton == key), None)
+        if frame is None:
+            frame = next(iter(roots), None)
         rig.matrix_world = (_trs(frame.position, frame.rotation, frame.scale)
                             if frame is not None else Matrix.Identity(4))
         self._stamp(rig, skeleton, names)
