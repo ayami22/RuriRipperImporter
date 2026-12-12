@@ -159,6 +159,15 @@ def _floats(raw, width):
     return np.frombuffer(raw, dtype=np.float32).reshape(-1, width)
 
 
+def scalar_curve(path, raw):
+    """A scalar curve row with interleaved time, value and two tangents."""
+    from .unity.clip_curves import Channel
+
+    frames = _floats(raw, 4).astype(np.float64)
+    return Channel(path, frames[:, 0], frames[:, 1:2], frames[:, 2:3],
+                   frames[:, 3:4], attribute=path)
+
+
 class Node:
     """One transform of one seed: what sits on it, where it sits, what it draws."""
 

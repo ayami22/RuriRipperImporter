@@ -79,8 +79,8 @@ class MorphDriver:
 
 class MorphAsset:
     """One parsed SkeletalMorph asset: its kind, its channels, and the drivers
-    in them. ``guid`` is the closure key it was loaded under; ``cab`` is the archive
-    it was read from, the identity its morph library entry states."""
+    in them. ``guid`` is the full resource path, including the container for
+    timeline expressions whose authored names can recur in several units."""
 
     __slots__ = ("guid", "name", "kind", "cab", "duration", "flags", "channels",
                  "references", "phoneme_sets")

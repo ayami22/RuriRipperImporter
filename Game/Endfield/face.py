@@ -19,6 +19,7 @@ Nothing here imports a host.
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from ...Kernel import host as host_port
 from ...Kernel.app import browser as app_browser
@@ -46,7 +47,7 @@ SHAPE_KEY_RULE = {"suffix": r"_(?:[trs][xyz])_(max|min)$",
 # why an unlisted kind still gets a readable tab from the fallback rather than
 # needing an entry here.
 _KIND_LABELS = {"emotion": "Emotions", "pose": "Poses", "morphanimation": "Animations",
-                "cfg": "Config"}
+                "dialogue": "Dialogue", "cfg": "Config"}
 
 
 def state_of(context):
@@ -57,7 +58,7 @@ def state_of(context):
 # State
 # ---------------------------------------------------------------------------
 MORPH_ITEM = Schema("EndfieldMorphItem", """One library entry as the panel shows
-it. ``asset`` is the game's own name for it, which is the identity the whole morph
+    it. ``asset`` is its full resource path, which is the identity the whole morph
 library is keyed by; the asset itself lives in morph_state (never mirrored into
 panel state -- 634 animations with full curves have no business in a .blend).""", (
     Field("name", app_state.STRING, ""),
@@ -285,7 +286,7 @@ def _apply_item(state, context, index):
     if not (0 <= index < len(state.items)):
         return False
     asset = morph_state.ASSETS.get(state.items[index].asset)
-    if asset is None:
+    if asset is None or (asset.kind == "dialogue" and not asset.is_animated()):
         return False
     apply_weights(state, context, skeletal_morph.sample_weights(asset, 0.0))
     return True
@@ -323,10 +324,12 @@ def _fill_items(state, context):
     if state.section == DRIVER_SECTION:
         return
     bound = _bindings(context, state)["ctrls"]
-    for asset in morph_state.loaded_of_kind(state.section, _character_only(state)):
+    assets = morph_state.loaded_of_kind(state.section, _character_only(state))
+    names = Counter(asset.name for asset in assets)
+    for asset in assets:
         item = state.items.add()
-        item.name = asset.name
-        item.asset = asset.name
+        item.name = asset.name if names[asset.name] == 1 else f"{asset.name} · {asset.guid}"
+        item.asset = asset.guid
         item.kind = asset.kind
         item.duration = asset.duration
         item.animated = asset.is_animated()
@@ -463,13 +466,12 @@ def _load_library(context, arguments):
     tables."""
     state = state_of(context)
     entries, dropped = morph_state.plan_load()
-    cabs = morph_state.cabs_for(entries)
-    if not cabs:
+    if not entries:
         state.status = "Nothing to load -- run Scan Rig first."
         return {"CANCELLED"}
 
     include_assets = yield command.Read(datasets.morph_assets_available, 0.1)
-    parsed = yield command.Read(lambda: morph_state.load(cabs, include_assets), 0.8)
+    parsed = yield command.Read(lambda: morph_state.load(entries, include_assets), 0.8)
 
     # Re-table now, not before: the character's avatar -- the ctrl-to-bone table the
     # whole system runs on -- only exists after this load.

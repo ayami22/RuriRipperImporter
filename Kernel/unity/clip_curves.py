@@ -143,7 +143,7 @@ class Channel:
         if key_count == 1:
             return np.repeat(self.values[:1], n, axis=0)
 
-        segment = np.clip(np.searchsorted(times, sample_times) - 1, 0, key_count - 2)
+        segment = np.clip(np.searchsorted(times, sample_times, side="right") - 1, 0, key_count - 2)
         t0 = times[segment]
         dt = times[segment + 1] - t0
         degenerate = dt <= 1e-9
@@ -157,13 +157,15 @@ class Channel:
 
         v0 = self.values[segment]
         v1 = self.values[segment + 1]
-        m0 = self.out_slopes[segment] * dt[:, None]
-        m1 = self.in_slopes[segment + 1] * dt[:, None]
+        left = self.out_slopes[segment]
+        right = self.in_slopes[segment + 1]
+        stepped = np.isinf(left) | np.isinf(right)
+        m0 = np.where(stepped, 0.0, left) * dt[:, None]
+        m1 = np.where(stepped, 0.0, right) * dt[:, None]
         out = (h00[:, None] * v0 + h10[:, None] * m0
                + h01[:, None] * v1 + h11[:, None] * m1)
 
-        if degenerate.any():
-            out[degenerate] = v0[degenerate]
+        out = np.where(stepped | degenerate[:, None], v0, out)
         low = sample_times <= times[0]
         if low.any():
             out[low] = self.values[0]

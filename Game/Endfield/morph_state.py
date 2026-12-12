@@ -18,7 +18,7 @@ HOLDS_PROCESS_STATE = True
 
 LIBRARY = {}          # kind -> [entry dict]; entry = {cab, name, path, kind}
 CHARACTER_TOKEN = ""  # the name fragment that marks a character's own assets ("pelica")
-ASSETS = {}           # asset name -> skeletal_morph.MorphAsset, for whatever has been loaded
+ASSETS = {}           # resource path -> skeletal_morph.MorphAsset
 AVATARS = {}          # avatar name -> skeletal_morph.MorphAvatar (the ctrl -> bone-delta tables)
 SCOPED_KINDS = set()  # kinds the last load narrowed to CHARACTER_TOKEN, see plan_load
 
@@ -108,54 +108,52 @@ def plan_load():
     return entries, dropped
 
 
-def load(cabs, include_assets=True):
-    """Read everything these CABs carry into ASSETS and AVATARS: the poses,
-    emotions, animations and lipsync configs, and the ctrl-to-bone tables. Every
-    field shape is the hook's answer off the game's own typed assets; what is
-    rebuilt here is the object a host samples through. Returns how many were
-    added."""
-    return (load_assets(cabs) if include_assets else 0) + load_avatars(cabs)
+def load(entries, include_assets=True):
+    """Load the selected asset rows and the CABs carrying their avatar mappings."""
+    paths = [entry["path"] for entry in entries if not entry["cab"]]
+    cabs = cabs_for(entries)
+    return ((load_assets(paths) if include_assets else 0)
+            + (load_avatars(cabs) if cabs else 0))
 
 
-def load_assets(cabs):
-    """The pose/emotion/animation/lipsync assets, keyed by the game's own name --
-    the identity every list here already draws and the lipsync config points
-    with."""
+def load_assets(paths):
+    """Read the expression rows keyed by full path, including lip pose references."""
+    paths = list(dict.fromkeys(path for path in paths if path not in ASSETS))
+    if not paths:
+        return 0
     added = 0
     curves = {}
-    for row in datasets.morph_drivers(cabs):
+    for row in datasets.morph_drivers(paths):
         curves.setdefault(row["asset"], []).append(row)
     flags = {}
-    for row in datasets.morph_flags(cabs):
+    for row in datasets.morph_flags(paths):
         flags.setdefault(row["asset"], {})[row["flag"]] = row["value"]
     references = {}
-    for row in datasets.morph_references(cabs):
+    for row in datasets.morph_references(paths):
         entry = references.setdefault(row["asset"], {})
         if row["index"] < 0:
             entry[row["field"]] = row["target"]
         else:
             entry.setdefault(row["field"], []).append(row["target"])
     phonemes = {}
-    for row in datasets.morph_lipsync(cabs):
+    for row in datasets.morph_lipsync(paths):
         phonemes.setdefault(row["asset"], {}).setdefault(row["set"], []).append(
             (row["slot"], row["target"]))
 
-    for row in datasets.morph_assets(cabs):
-        name = row["name"]
-        if name in ASSETS:
-            continue
-        asset = skeletal_morph.MorphAsset(name, name, row["kind"], row["cab"])
+    for row in datasets.morph_assets(paths):
+        key = row["asset"]
+        asset = skeletal_morph.MorphAsset(key, row["name"], row["kind"], "")
         asset.duration = row["duration"]
-        asset.flags = flags.get(name, {})
-        asset.references = references.get(name, {})
+        asset.flags = flags.get(key, {})
+        asset.references = references.get(key, {})
         asset.phoneme_sets = {set_id: [target for _slot, target in sorted(slots)]
-                              for set_id, slots in phonemes.get(name, {}).items()}
-        for driver in curves.get(name, ()):
+                              for set_id, slots in phonemes.get(key, {}).items()}
+        for driver in curves.get(key, ()):
             asset.channels.setdefault(driver["channel"], []).append(
                 skeletal_morph.MorphDriver(driver["ctrl"], driver["channel"],
                                            value=driver["value"] if driver["has_value"] else None,
                                            curve=driver["curve"]))
-        ASSETS[name] = asset
+        ASSETS[key] = asset
         added += 1
     return added
 
@@ -291,10 +289,8 @@ def avatars_for(token=""):
 def loaded_of_kind(kind, character_only=False):
     """Parsed assets of one kind, in the discovered order, so a host's list
     keeps the same ordering before and after loading."""
-    wanted = {entry["cab"].lower() for entry in entries_for(kind, character_only)}
-    assets = [asset for asset in ASSETS.values() if asset.cab.lower() in wanted]
-    assets.sort(key=lambda asset: asset.name.lower())
-    return assets
+    return [ASSETS[entry["path"]] for entry in entries_for(kind, character_only)
+            if entry["path"] in ASSETS]
 
 
 def all_ctrl_names():
@@ -313,7 +309,7 @@ def cabs_for(entries):
     cabs = []
     for entry in entries:
         cab = entry["cab"]
-        if cab not in seen:
+        if cab and cab not in seen:
             seen.add(cab)
             cabs.append(cab)
     return cabs

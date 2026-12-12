@@ -732,57 +732,51 @@ def morph_assets_available():
         return required.issubset(table.cell(index, "id") for index in range(len(table)))
 
 
-def morph_assets(cabs):
-    """The pose/emotion/animation/lipsync assets these CABs carry, each with the
-    archive it was read from. Which of the four an asset IS comes from the fields it
-    carries, which is the hook's read."""
-    return [{"name": row["name"], "kind": row["kind"], "cab": row["cab"], "duration": row["duration"],
+def morph_assets(paths):
+    """The pose, emotion, animation and lipsync records at these resource paths."""
+    return [{"asset": row["asset"], "name": row["name"], "kind": row["kind"], "duration": row["duration"],
              "animated": bool(_int(row["animated"]))}
-            for row in _rows(MORPH_ASSETS, cab=list(cabs))]
+            for row in _rows(MORPH_ASSETS, path=list(paths))]
 
 
-def morph_drivers(cabs):
+def morph_drivers(paths):
     """One ctrl inside one channel. ``curve`` is a clip_curves.Channel rebuilt
     from the keyframes the hook handed over as raw float32 -- the same channel
     object the transform curves use, so a host samples both through one
     vectorized evaluator."""
-    from ...Kernel.unity import clip_curves
-    import numpy
+    from ...Kernel.statement import scalar_curve
 
     built = []
-    for row in _rows(MORPH_DRIVERS, cab=list(cabs)):
+    for row in _rows(MORPH_DRIVERS, path=list(paths)):
         keys = _int(row["keys"])
         curve = None
         if keys:
-            frames = numpy.frombuffer(row["curve"], dtype="<f4").reshape((keys, 4)).astype(numpy.float64)
-            curve = clip_curves.Channel(row["ctrl"], frames[:, 0].copy(),
-                                        frames[:, 1:2].copy(), frames[:, 2:3].copy(),
-                                        frames[:, 3:4].copy(), attribute=row["ctrl"])
+            curve = scalar_curve(row["ctrl"], row["curve"])
         built.append({"asset": row["asset"], "channel": row["channel"], "ctrl": row["ctrl"],
                       "has_value": bool(_int(row["hasValue"])), "value": row["value"],
                       "curve": curve})
     return built
 
 
-def morph_flags(cabs):
+def morph_flags(paths):
     """The boolean switches an asset carries, by the game's own field names."""
     return [{"asset": row["asset"], "flag": row["flag"], "value": bool(_int(row["value"]))}
-            for row in _rows(MORPH_FLAGS, cab=list(cabs))]
+            for row in _rows(MORPH_FLAGS, path=list(paths))]
 
 
-def morph_references(cabs):
-    """What one asset points at, by the pointed-at asset's own name. ``index`` is
+def morph_references(paths):
+    """What one asset points at, by full resource path. ``index`` is
     -1 for a single reference and the slot for a list."""
     return [{"asset": row["asset"], "field": row["field"], "index": _int(row["index"]),
              "target": row["target"]}
-            for row in _rows(MORPH_REFERENCES, cab=list(cabs))]
+            for row in _rows(MORPH_REFERENCES, path=list(paths))]
 
 
-def morph_lipsync(cabs):
+def morph_lipsync(paths):
     """A lipsync config's phoneme sets: which pose fills which slot of which set."""
     return [{"asset": row["asset"], "set": _int(row["set"]), "slot": _int(row["slot"]),
              "target": row["target"]}
-            for row in _rows(MORPH_LIPSYNC, cab=list(cabs))]
+            for row in _rows(MORPH_LIPSYNC, path=list(paths))]
 
 
 def morph_avatars(cabs):
