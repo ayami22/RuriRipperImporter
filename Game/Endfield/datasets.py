@@ -21,7 +21,7 @@ from __future__ import annotations
 from contextlib import closing
 
 from ...Kernel.app import picture, staging
-from ...Kernel.bridge import cabmap_state
+from ...Kernel.bridge import cabmap_state, session
 
 MAPS = "endfield.scene.maps"
 LANDMARKS = "endfield.scene.landmarks"
@@ -725,6 +725,13 @@ def morph_library():
     return _rows(MORPH_LIBRARY)
 
 
+def morph_assets_available():
+    """Whether this install publishes the expression and lipsync tables."""
+    required = {MORPH_ASSETS, MORPH_DRIVERS, MORPH_FLAGS, MORPH_REFERENCES, MORPH_LIPSYNC}
+    with closing(session.table("core.datasets")) as table:
+        return required.issubset(table.cell(index, "id") for index in range(len(table)))
+
+
 def morph_assets(cabs):
     """The pose/emotion/animation/lipsync assets these CABs carry, each with the
     archive it was read from. Which of the four an asset IS comes from the fields it
@@ -807,7 +814,7 @@ def morph_bones(cabs):
 def morph_shader_params(cabs):
     """The ctrls that drive a material parameter rather than geometry."""
     return [{"avatar": row["avatar"], "ctrl": row["ctrl"], "param": row["param"],
-             "default": row["default"]}
+             "default": row["default"], "component": row.get("component", -1)}
             for row in _rows(MORPH_SHADER_PARAMS, cab=list(cabs))]
 
 

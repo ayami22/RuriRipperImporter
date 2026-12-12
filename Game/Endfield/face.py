@@ -28,7 +28,7 @@ from ...Kernel.app import schemas
 from ...Kernel.app.state import Field, Schema
 from ...Kernel.app import state as app_state
 from ...Kernel.bridge import cabmap_state
-from . import identity, morph_state, skeletal_morph
+from . import datasets, identity, morph_state, skeletal_morph
 
 STATE = "ruri_character"
 
@@ -242,11 +242,12 @@ def _on_item_activated(state, context):
     _apply_item(state, context, index)
 
 
-def _on_driver_weight(state, context):
+def _on_driver_weight(_driver, context):
     """Dragging one slider re-applies the WHOLE driver set, not just that ctrl:
     bone deltas accumulate, so a bone several ctrls share can only be solved from
     all of their weights at once. The other sliders keep their values, so what the
     user sees is still "I moved this one"."""
+    state = state_of(context)
     rig = _rig(context, state)
     if rig is None:
         return
@@ -425,6 +426,8 @@ def _scan(context, arguments):
     # otherwise the rig is named after its entity, so its own name is the key the
     # game files that declaration under.
     if rig.name != state.armature_name:
+        if state.armature_name:
+            state.character_token = ""
         state.face_morph = ""
     state.armature_name = rig.name
     state.face_morph = state.face_morph or identity.declared_face_morph(rig.name)
@@ -465,17 +468,18 @@ def _load_library(context, arguments):
         state.status = "Nothing to load -- run Scan Rig first."
         return {"CANCELLED"}
 
-    parsed = yield command.Read(lambda: morph_state.load(cabs), 0.8)
+    include_assets = yield command.Read(datasets.morph_assets_available, 0.1)
+    parsed = yield command.Read(lambda: morph_state.load(cabs, include_assets), 0.8)
 
     # Re-table now, not before: the character's avatar -- the ctrl-to-bone table the
     # whole system runs on -- only exists after this load.
     retable(state)
     bound = _bindings(context, state)
-    vocabulary = morph_state.all_ctrl_names()
+    vocabulary = set(morph_state.all_ctrl_names()) | set(table_of(state)["deltas"])
     hits = sum(1 for ctrl in vocabulary if ctrl in bound["ctrls"])
     state.library_ready = True
     via = ", ".join("{0} {1}".format(count, how) for count, how in bound["via"])
-    lines = []
+    lines = [] if include_assets else ["Expression presets and phoneme sets are unavailable for this install."]
     if dropped:
         # Never a silent cap: say what was left out and why.
         lines.append("{0} asset(s) skipped -- {1} narrowed to '{2}'.".format(

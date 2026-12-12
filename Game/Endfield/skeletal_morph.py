@@ -153,7 +153,7 @@ class MorphAvatar:
         self.bone_names = []      # boneID -> bone name
         self.base_pose = {}       # boneID -> MorphBoneDelta
         self.mappings = {}        # ctrl name -> [MorphBoneDelta]
-        self.shader_params = {}   # ctrl name -> {"param": str, "default": float}
+        self.shader_params = {}   # ctrl name -> material parameter, default value and vector component (-1 for scalar)
 
     def ctrl_names(self):
         return sorted(self.mappings)

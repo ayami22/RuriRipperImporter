@@ -108,13 +108,13 @@ def plan_load():
     return entries, dropped
 
 
-def load(cabs):
+def load(cabs, include_assets=True):
     """Read everything these CABs carry into ASSETS and AVATARS: the poses,
     emotions, animations and lipsync configs, and the ctrl-to-bone tables. Every
     field shape is the hook's answer off the game's own typed assets; what is
     rebuilt here is the object a host samples through. Returns how many were
     added."""
-    return load_assets(cabs) + load_avatars(cabs)
+    return (load_assets(cabs) if include_assets else 0) + load_avatars(cabs)
 
 
 def load_assets(cabs):
@@ -179,6 +179,8 @@ def load_avatars(cabs):
         name = row["name"]
         if name not in AVATARS and name not in fresh:
             fresh[name] = skeletal_morph.MorphAvatar(name, name, int(row["tag_id"]))
+    if not fresh:
+        return 0
     for row in datasets.morph_ctrls(cabs):
         avatar = fresh.get(row["avatar"])
         if avatar is not None:
@@ -198,7 +200,8 @@ def load_avatars(cabs):
     for row in datasets.morph_shader_params(cabs):
         avatar = fresh.get(row["avatar"])
         if avatar is not None:
-            avatar.shader_params[row["ctrl"]] = {"param": row["param"], "default": row["default"]}
+            avatar.shader_params[row["ctrl"]] = {"param": row["param"], "default": row["default"],
+                                                  "component": row["component"]}
     AVATARS.update(fresh)
     return len(fresh)
 
