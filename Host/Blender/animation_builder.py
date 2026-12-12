@@ -203,6 +203,7 @@ def _channels_by_path(channels, kind, clip_name):
 
 
 SAMPLE_RATE_KEY = "ruri_sample_rate"
+CLIP_KEY = "ruri_clip_key"
 
 
 def build_action(clip, armature_obj, maps, path_to_meshobjects=None, options=None,
@@ -252,6 +253,7 @@ def build_action(clip, armature_obj, maps, path_to_meshobjects=None, options=Non
     # one the asset states (a decoded clip can run a few frames past its own
     # stopTime).
     action[SAMPLE_RATE_KEY] = float(sample_rate)
+    action[CLIP_KEY] = clip.key
     # action.name, not the clip name: Blender has already uniquified it against every
     # existing action, which is exactly the guarantee the slot identifier needs (see
     # prepare_channels). Importing the same clip twice would otherwise mint a second

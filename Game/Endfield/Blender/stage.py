@@ -45,7 +45,7 @@ import re
 import bpy
 from bpy_extras import anim_utils
 
-from ....Host.Blender import nla, rig_identity, step_loader
+from ....Host.Blender import animation_builder, nla, rig_identity, step_loader
 from ....Kernel import extensions
 from ....Kernel import statement as kernel_statement
 from ....Kernel.app import loading
@@ -152,6 +152,7 @@ class Stage:
         # The options every model of this unit is loaded with -- the browser's own.
         self.options = {}
         self.cast = {}
+        self.morph_actions = {}
 
     def frame(self, seconds):
         return seconds * self.fps
@@ -214,6 +215,7 @@ def build_steps(context, unit, variant="", language="", scene_mode=SCENE_NONE):
             stage.unplaced.append(pending["source"])
     yield from _cast_steps(stage, manifest)
     _stand_cast(stage, rows)
+    _build_morph_actions(stage, rows)
 
     for row in rows:
         if not _drives_camera(row):
@@ -241,8 +243,8 @@ def _manifest(rows):
         if not key or key in members or key in unresolved:
             continue
         if row["seed"]:
-            members[key] = {"key": key, "label": row["performer"] or row["actor"],
-                            "seed": row["seed"]}
+            members[key] = {"key": key, "label": row.get("performer") or row["actor"],
+                            "seed": row["seed"], "bound": row["kind"] == "morph"}
         else:
             unresolved.append(key)
     direct = []
@@ -278,7 +280,7 @@ def _identity(row):
     ways across a unit (``gentleman_hsteacher_10`` on its clip, ``npc_gentleman_
     hsteacher_10`` on its binding), and keying on the writing makes one person two
     performers, each loading the same model onto a rig the other cannot use."""
-    return row["character"] or row["template"] or row["actor"] or ""
+    return row.get("character") or row.get("template") or row["actor"] or ""
 
 
 def _cast_steps(stage, manifest):
@@ -352,6 +354,20 @@ def _anchor_for(stage, binding):
     return None
 
 
+def _exact_anchor(stage, path):
+    matches = []
+    props = set(stage.props.values())
+    for obj in props:
+        segments = []
+        current = obj
+        while current in props and current.parent in props:
+            segments.append(re.sub(r"\.\d{3,}$", "", current.name))
+            current = current.parent
+        if "/".join(reversed(segments)) == path:
+            matches.append(obj)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _stand_cast(stage, rows):
     """Put each performer where the unit's own prefab puts them.
 
@@ -369,7 +385,7 @@ def _stand_cast(stage, rows):
         rig = stage.actors.get(_identity(row))
         if rig is None or rig.parent is not None:
             continue
-        anchor = _anchor_for(stage, row["target"])
+        anchor = (_exact_anchor if row["kind"] == "morph" else _anchor_for)(stage, row["target"])
         if anchor is None:
             continue
         rig.parent = anchor
@@ -397,6 +413,7 @@ def _stage_rows(unit, variant, language):
     names = table.names
     rows = [{name: table.cell(index, name) for name in names} for index in range(len(table))]
     for row in rows:
+        row.setdefault("class", "")
         for name in ("at", "until", "clipIn", "speed", "blendIn", "blendOut", "rate", "length",
                      "crossFade"):
             row[name] = _real(row.get(name))
@@ -433,6 +450,9 @@ _ACTOR_RIGS = {}
 
 def _rig_for(context, member):
     """The armature that IS this member, if the scene already holds it."""
+    if member["bound"]:
+        # These identities are local to an instance of the stage prefab.
+        return None
     known = bpy.data.objects.get(_ACTOR_RIGS.get(member["key"], ""))
     if known is not None and known.type == "ARMATURE" and known.name in context.scene.objects:
         return known
@@ -452,11 +472,13 @@ def _adopt(context, member, built, before):
     appeared during THIS member's load. Naming is what put 361 unbound meshes at the origin
     once already."""
     rig = built.rig if built is not None else None
+    if member["bound"] and (rig is None or rig_identity.seed_of(rig) != member["seed"]):
+        return None
     if rig is None:
         added = [obj for obj in context.scene.objects
                  if obj.type == "ARMATURE" and obj.name not in before]
         rig = added[0] if added else None
-    if rig is not None:
+    if rig is not None and not member["bound"]:
         _ACTOR_RIGS[member["key"]] = rig.name
     return rig
 
@@ -492,23 +514,56 @@ def land_clips(context, by_actor):
 
 # ── the directives ──────────────────────────────────────────────────────────
 
-@needs("motion", "additive", "camera", "morph")
+@needs("motion", "additive", "camera")
 def _needs_clip(row):
-    """A motion, a shot, or a FACE is a clip: the timeline names it and the CAB it
-    lives in.
-
-    An EXPRESSION is a clip like any other here -- the game files a dialogue's expression,
-    lipsync and blink under morphanim/ as plain AnimationClips named exactly as the
-    directive names them, not as the SkeletalMorph assets the Character tab reads.
-    So they need no reader of their own; they need to be marked.
-
-    Lipsync and auto-blink are NOT clips and are not marked: their directive names a
-    config or the object the runtime toggles, not an animation, so they stay what
-    they honestly are -- a mark on the timeline saying when the game switched them."""
+    """Prefetch the ordinary animation assets named by the timeline."""
     return [(CLIP, row["sourceCab"])]
 
 
-@realizer("motion", "additive", "morph")
+def _build_morph_actions(stage, rows):
+    by_actor = {}
+    for row in rows:
+        if row["kind"] != "morph" or not row.get("clipSeed"):
+            continue
+        actor = _identity(row)
+        rig = stage.actors.get(actor)
+        if rig is not None and (not stage.props or
+                                (rig.parent is not None and rig.parent == _exact_anchor(stage, row["target"]))):
+            by_actor.setdefault(actor, set()).add(row["clipSeed"])
+    for actor, seeds in by_actor.items():
+        rig = stage.actors.get(actor)
+        if rig is None:
+            continue
+        before = set(bpy.data.actions)
+        try:
+            played, lines = loading.perform(stage.context, sorted(seeds), rig=rig,
+                                            options=dict(stage.options, retarget_face=False))
+            if played != len(seeds):
+                stage.notes.extend(lines)
+        except (ValueError, RuntimeError) as exc:
+            stage.notes.append(str(exc))
+        # Use the statement key, which includes the full path and actor identity.
+        for action in bpy.data.actions:
+            key = action.get(animation_builder.CLIP_KEY)
+            if action not in before and key in seeds:
+                stage.morph_actions[actor, key] = action
+
+
+@realizer("morph")
+def _realize_morph(stage, row):
+    if row.get("status") == "empty":
+        return
+    actor = _identity(row)
+    rig = stage.actors.get(actor)
+    action = stage.morph_actions.get((actor, row.get("clipSeed")))
+    if rig is None or action is None:
+        stage.unplaced.append(row.get("source") or row.get("status", "morph"))
+        return
+    _place_strip(rig, row, action, stage.fps, morph=True)
+    stage.placed += 1
+
+
+@realizer("motion", "additive")
 def _realize_motion(stage, row):
     target, action = _target_of(stage, row)
     if target is None or action is None:
@@ -951,7 +1006,7 @@ def _action_rate(action, row, fps):
     return row["rate"] if row["rate"] > 0 else fps
 
 
-def _place_strip(rig, row, action, fps):
+def _place_strip(rig, row, action, fps, morph=False):
     """Put one action where the timeline puts it. Timeline states a clip in SECONDS
     against its own sample rate; a strip states a frame span plus the action frames
     it consumes. The two are the same statement in different units."""
@@ -963,9 +1018,11 @@ def _place_strip(rig, row, action, fps):
     consumed = max((row["until"] - row["at"]) * (row["speed"] or 1.0) * sample, 1.0 / sample)
     source_start = row["clipIn"] * sample
     slot = action.slots[0] if len(action.slots) else None
+    clip_end = float(action.frame_range[1]) if morph else None
     strip = nla.place_strip(track, action, slot, start, start + span,
-                            source_start, source_start + consumed,
-                            min(row["blendIn"] * fps, span), min(row["blendOut"] * fps, span))
+                             source_start, source_start + consumed,
+                             min(row["blendIn"] * fps, span), min(row["blendOut"] * fps, span),
+                             clip_end, bool(row.get("loop")))
     # A clip the timeline tags with a branch plays only while that branch is the
     # chosen option, and nothing is chosen until the reader chooses.
     strip.mute = row["muted"] > 0 or row["branch"] != 0
