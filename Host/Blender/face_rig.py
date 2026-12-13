@@ -7,7 +7,7 @@ as. Nothing here knows which game wrote that table, what its assets are called, 
 where it read them; a second game with a ctrl-driven face brings its own table and
 this file does not change.
 
-TWO KINDS OF TARGET, one pass:
+Three kinds of target, one pass:
 
 ``ShapeKeyBinding``  the ctrls a mesh bakes as ``<ctrl><suffix>`` shape keys. Each
                      drives its own key independently, so applying one never
@@ -16,7 +16,8 @@ TWO KINDS OF TARGET, one pass:
                      ctrls routinely push the same bone -- so a pose is solved for
                      every governed bone at once.
 
-Both are merged into one binding, so a ctrl bound as both drives both.
+``AtlasBinding``     absolute scalar inputs on an actor-local material. Missing
+                     axes revert to their authored defaults rather than zero.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import re
 import bpy
 
 from ...Kernel import statement as kernel_statement
-from . import animation_builder, rig_identity
+from . import animation_builder, face_atlas, rig_identity
 
 
 def _conversion():
@@ -383,6 +384,9 @@ class RigBinding:
     def shape_binding(self):
         return next((p for p in self.providers if isinstance(p, ShapeKeyBinding)), None)
 
+    def atlas_binding(self):
+        return next((p for p in self.providers if isinstance(p, face_atlas.AtlasBinding)), None)
+
     def __contains__(self, ctrl):
         return any(ctrl in provider.ctrls for provider in self.providers)
 
@@ -401,17 +405,21 @@ def _binding_for(rig, table):
     "bound" from silently meaning "bound to something else"."""
     if rig is None:
         return RigBinding("", [])
-    if (_BINDING["binding"] is None or _BINDING["rig"] != rig.name
+    identity_key = getattr(rig, 'session_uid', rig.as_pointer())
+    if (_BINDING["binding"] is None or _BINDING["rig"] != identity_key
             or _BINDING["table"] is not table):
+        meshes = rig_meshes(rig)
         providers = [ShapeKeyBinding(_resolve_shape_keys(
-            rig, rig_meshes(rig), (table or {}).get("shape_rule")))]
+            rig, meshes, (table or {}).get("shape_rule")))]
+        if (table or {}).get("material_targets"):
+            providers.append(face_atlas.AtlasBinding(meshes, table["material_targets"]))
         if (table or {}).get("deltas"):
             identity = rig_identity.of(rig)
             if identity is not None:
                 bones = BoneBinding(rig, table, identity)
                 if bones.ctrls:
                     providers.append(bones)
-        _BINDING.update(rig=rig.name, table=table,
+        _BINDING.update(rig=identity_key, table=table,
                         binding=RigBinding(rig.name, providers))
     return _BINDING["binding"]
 
@@ -422,7 +430,10 @@ def bindings(context, rig, table):
     binding = _binding_for(rig, table)
     bones = binding.bone_binding()
     shapes = binding.shape_binding()
+    atlas = binding.atlas_binding()
     via = []
+    if atlas and atlas.ctrls:
+        via.append((len(atlas.ctrls), "via material inputs"))
     if bones is not None:
         via.append((len(bones.ctrls), "via bones"))
     if shapes is not None and shapes.ctrls:
@@ -432,7 +443,7 @@ def bindings(context, rig, table):
         "via": via,
         "missing_bones": sorted(bones.unmatched_source_names) if bones is not None else [],
         "rest_error": bones.rest_error if bones is not None else None,
-        "reason": "" if bones is not None else _no_bone_binding_reason(rig, table),
+        "reason": "" if bones is not None or (atlas and atlas.ctrls) else _no_bone_binding_reason(rig, table),
     }
 
 
@@ -476,8 +487,128 @@ def bake(context, rig, table, tracks, frames, fps, name, into=None):
     body animation is already keyed there, whose facial channels this replaces."""
     binding = _binding_for(rig, table)
     wrote = _bake_shape_keys(binding.shape_binding(), tracks, fps, name)
+    atlas = binding.atlas_binding()
+    if atlas and any(tracks.get(ctrl) for ctrl in atlas.ctrls):
+        for tree, sockets in atlas.sockets():
+            action, slot = _atlas_action(tree, sockets, tracks, fps, name)
+            animation_builder.adopt_action(tree, action, slot, frame_range=False)
+            wrote = True
     wrote |= _bake_bones(binding.bone_binding(), tracks, frames, fps, name, into)
     return wrote
+
+
+def _atlas_action(tree, sockets, tracks, fps, name):
+    action = bpy.data.actions.new(name)
+    try:
+        action.use_fake_user = True
+        action['ruri_face_atlas'] = True
+        action[animation_builder.SAMPLE_RATE_KEY] = float(fps)
+        curves, slot = animation_builder.prepare_channels(action, action.name, 'NODETREE')
+        for row, socket in sockets:
+            keys = tracks.get(row['ctrl']) or [(0, row['default'], 0, 0)]
+            target = MorphTarget(tree, socket.path_from_id('default_value'), 1, None, row['ctrl'])
+            _write_weight_fcurve(curves, keys, target, fps)
+        return action, slot
+    except Exception:
+        bpy.data.actions.remove(action)
+        raise
+
+
+def atlas_rest_track(tree, sockets, fps):
+    """Blender blends unkeyed Value sockets from zero, even for unit scales.
+    Supply the declared rest pose beneath the timeline, including its gaps."""
+    animation = tree.animation_data_create()
+    action, slot = _atlas_action(tree, sockets, {}, fps, 'Display defaults')
+    action.use_fake_user = False
+    track = animation.nla_tracks.new()
+    try:
+        track.name = action.name
+        strip = track.strips.new(action.name, 0, action)
+        strip.action_slot = slot
+        strip.extrapolation = 'HOLD'
+    except Exception:
+        animation.nla_tracks.remove(track)
+        bpy.data.actions.remove(action)
+        raise
+
+
+def atlas_crossfades(tree):
+    """Keep continuous inputs blended but never interpolate through unrelated cells.
+
+    In a matched pair of fades, the upper REPLACE strip already fades against
+    the lower one. Only one ramp is needed. For the discrete image index use
+    the dominant take, sampling its own strip time (including trims and loops).
+    """
+    from bpy_extras import anim_utils
+    path = next(n.outputs[0].path_from_id('default_value') for n in tree.nodes
+                if n.get('ruri_face_atlas') == 'frame')
+    lanes = tree.animation_data.nla_tracks
+    strips = [s for lane in lanes for s in lane.strips if not s.mute and s.action
+              and s.action.get('ruri_face_atlas') and s.action.get(animation_builder.CLIP_KEY)]
+
+    def sampler(strip):
+        bag = anim_utils.action_get_channelbag_for_slot(strip.action, strip.action_slot)
+        frames = bag.fcurves.find(path)
+        clock = next(c for c in strip.fcurves if c.data_path == 'strip_time')
+
+        def value(at):
+            t = clock.evaluate(at)
+            if strip.use_animated_time_cyclic and strip.action_frame_end > 0:
+                t %= strip.action_frame_end
+            return frames.evaluate(t)
+        return value
+
+    layer = None
+    for incoming in sorted(strips, key=lambda s: s.frame_start):
+        start, ramp = incoming.frame_start, incoming.blend_in
+        if not ramp:
+            continue
+        matches = [s for s in strips if s.frame_start < start and abs(s.frame_end - start - ramp) < 1e-3
+                   and abs(s.blend_out - ramp) < 1e-3]
+        if len(matches) != 1:
+            continue
+        outgoing, = matches
+        end = outgoing.frame_end
+        if strips.index(outgoing) < strips.index(incoming):
+            outgoing.blend_out = 0
+        else:
+            incoming.blend_in = 0
+        before, after = sampler(outgoing), sampler(incoming)
+        switch = (start + end) / 2
+        times = sorted({start, switch, end, *range(math.ceil(start), math.ceil(end))})
+        if layer is None:
+            layer = lanes.new()
+            layer.name = 'Display cell transitions'
+        action = bpy.data.actions.new('Display cell transition')
+        curves, slot = animation_builder.prepare_channels(action, action.name, 'NODETREE')
+        curve = curves.new(path)
+        curve.keyframe_points.add(len(times))
+        for point, at in zip(curve.keyframe_points, times):
+            point.co = (at - start, before(at) if at < switch else after(at))
+            point.interpolation = 'CONSTANT'
+        curve.update()
+        strip = layer.strips.new(action.name, round(start), action)
+        strip.action_slot = slot
+        strip.frame_start_ui = start
+        strip.frame_end = end
+        strip.extrapolation = 'NOTHING'
+
+
+def atlas_clip(clip, tree, sockets):
+    """Project a native clip's named scalar inputs, including partial takes."""
+    inputs = {row['input']: row['ctrl'] for row, _socket in sockets}
+    tracks = {}
+    for channel in clip.channels:
+        ctrl = inputs.get(channel.attribute)
+        if not ctrl or ctrl in tracks or not len(channel.times) or channel.kind != 'float':
+            raise ValueError(f'{clip.name}: missing or ambiguous material input {channel.attribute}')
+        tracks[ctrl] = list(zip(channel.times, channel.values[:, 0], channel.in_slopes[:, 0],
+                                channel.out_slopes[:, 0]))
+    if not tracks or clip.sample_rate <= 0:
+        raise ValueError(f'{clip.name}: no timed material curves')
+    action, slot = _atlas_action(tree, sockets, tracks, clip.sample_rate, clip.name)
+    action[animation_builder.CLIP_KEY] = clip.key
+    return action, slot
 
 
 def _bake_shape_keys(shape_binding, tracks, fps, name):

@@ -311,10 +311,9 @@ class _Materialisation:
         rig_identity.stamp(rig, rests)
         rig_identity.stamp_avatar(rig, skeleton.avatar)
         rig_identity.stamp_source(rig, self.options.get("source_game", ""))
-        # The FIRST seed: a selection that built one rig out of several seeds put the
-        # character first and what it wears after it.
         seeds = list(self.statement.seeds)
-        rig_identity.stamp_seed(rig, seeds[0] if seeds else "")
+        rig_identity.stamp_seed(rig, skeleton.key if skeleton.key in seeds else next(iter(seeds), ""))
+        rig["ruri_detail"] = int(self.options.get("detail_level", 0))
 
     def _group_humanoid(self, rig, skeleton, names):
         """Sort a humanoid rig's bones into bone collections, as the avatar states
@@ -475,6 +474,7 @@ class _Materialisation:
         if data is None:
             return
         made = bpy.data.objects.new(node.name, data)
+        made["ruri_renderer"] = node.name
         self._collection_of(node).objects.link(made)
         self._draws_now(made, node)
         self._cast_shadows(made, node)

@@ -55,6 +55,7 @@ MORPH_AVATARS = "endfield.morph.avatars"
 MORPH_CTRLS = "endfield.morph.ctrls"
 MORPH_BONES = "endfield.morph.bones"
 MORPH_SHADER_PARAMS = "endfield.morph.shaderparams"
+MORPH_MATERIAL_TARGETS = "endfield.morph.material_targets"
 FACE_RETARGET = "endfield.face.retarget"
 UI_STAGES = "endfield.ui.stages"
 UI_STAGE = "endfield.ui.stage"
@@ -803,6 +804,15 @@ def morph_bones(cabs):
              "rotation": (row["rx"], row["ry"], row["rz"]),
              "scale": (row["sx"], row["sy"], row["sz"])}
             for row in _rows(MORPH_BONES, cab=list(cabs))]
+
+
+def morph_material_targets(seed, detail):
+    if not seed:
+        return []
+    with closing(session.table("core.datasets")) as table:
+        if not any(table.cell(index, "id") == MORPH_MATERIAL_TARGETS for index in range(len(table))):
+            return []
+    return _rows(MORPH_MATERIAL_TARGETS, seed=seed, lod=detail)
 
 
 def morph_shader_params(cabs):

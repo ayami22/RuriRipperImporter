@@ -45,8 +45,9 @@ import re
 import bpy
 from bpy_extras import anim_utils
 
-from ....Host.Blender import animation_builder, nla, rig_identity, step_loader
+from ....Host.Blender import animation_builder, face_rig, nla, rig_identity, step_loader
 from ....Kernel import extensions
+from ....Kernel import host as host_port
 from ....Kernel import statement as kernel_statement
 from ....Kernel.app import loading
 from ....Kernel.bridge import cabmap_state
@@ -153,6 +154,7 @@ class Stage:
         self.options = {}
         self.cast = {}
         self.morph_actions = {}
+        self.morph_owners = {}
 
     def frame(self, seconds):
         return seconds * self.fps
@@ -217,9 +219,15 @@ def build_steps(context, unit, variant="", language="", scene_mode=SCENE_NONE):
     _stand_cast(stage, rows)
     _build_morph_actions(stage, rows)
 
+    # Serialized take order need not be chronological. Blender clamps a strip
+    # moved back past an earlier neighbour, so append each material lane in time order.
     for row in rows:
-        if not _drives_camera(row):
+        if not _drives_camera(row) and not row.get('material'):
             _realize(stage, row)
+    for row in sorted((r for r in rows if r.get('material')), key=lambda r: r['at']):
+        _realize(stage, row)
+    for tree in set(stage.morph_owners.values()):
+        face_rig.atlas_crossfades(tree)
     yield step_loader.Mark(0.94)
     _finish(stage)
     if scene_mode != SCENE_NONE:
@@ -389,6 +397,8 @@ def _stand_cast(stage, rows):
         if anchor is None:
             continue
         rig.parent = anchor
+        rig['ruri_story_actor'] = _identity(row)
+        rig['ruri_story_unit'] = stage.unit
         rig.matrix_parent_inverse = Matrix.Identity(4)
         placed += 1
     stage.stood = placed
@@ -417,7 +427,7 @@ def _stage_rows(unit, variant, language):
         for name in ("at", "until", "clipIn", "speed", "blendIn", "blendOut", "rate", "length",
                      "crossFade"):
             row[name] = _real(row.get(name))
-        for name in ("order", "branch", "becomes", "reverse", "onTop", "muted", "model",
+        for name in ("order", "branch", "becomes", "reverse", "onTop", "muted", "model", "material",
                      "camera"):
             row[name] = int(_real(row.get(name)))
     return rows
@@ -499,7 +509,26 @@ def land_clips(context, by_actor):
     plain browser import was always for."""
     options = context.scene.ruri_cabmap.as_options()
     built, homeless = 0, []
-    for actor, cabs in by_actor.items():
+    for actor, rows in by_actor.items():
+        if rows[0].get('modelSeed'):
+            # A dialogue identity can recur on several stages or refer to a shared
+            # model. Only use an exact stage member or a selected copy of that model.
+            models = {row['modelSeed'] for row in rows}
+            units = {row['unit'] for row in rows}
+            matches = [obj for obj in context.scene.objects if obj.type == 'ARMATURE'
+                       and obj.get('ruri_story_actor') == actor and obj.get('ruri_story_unit') in units
+                       and rig_identity.seed_of(obj) in models]
+            rig = matches[0] if len(matches) == 1 else host_port.selected_rig(context)
+            if (len(models) != 1 or rig is None or rig_identity.seed_of(rig) not in models
+                    or rig.get('ruri_story_actor', actor) != actor or rig.get('ruri_story_unit', rows[0]['unit']) not in units):
+                homeless.append(actor)
+                continue
+            takes = {row['seed']: row for row in rows}
+            try:
+                built += _perform_takes(context, rig, takes, options, [])[0]
+            except ValueError:
+                homeless.append(actor)
+            continue
         rig = rig_named(context, actor)
         if rig is None and actor:
             homeless.append(actor)
@@ -507,7 +536,7 @@ def land_clips(context, by_actor):
             rig = context.object if getattr(context.object, "type", "") == "ARMATURE" else None
         if rig is None:
             continue
-        played, _lines = loading.perform(context, list(cabs), rig=rig, options=options)
+        played, _lines = loading.perform(context, [row['cab'] for row in rows], rig=rig, options=options)
         built += played
     return built, homeless
 
@@ -520,6 +549,23 @@ def _needs_clip(row):
     return [(CLIP, row["sourceCab"])]
 
 
+def _perform_takes(context, rig, takes, options, notes):
+    from ....Host.Blender import face_atlas
+    material = {key for key, row in takes.items() if _real(row.get('material'))}
+    atlas_sockets = {}
+    if material:
+        targets = datasets.morph_material_targets(rig_identity.seed_of(rig), host_port.current().rig_detail(rig))
+        atlas = face_atlas.AtlasBinding(face_rig.rig_meshes(rig), targets)
+        if len(atlas.targets) != 1:
+            raise ValueError(f'{rig.name}: expected one screen material, found {len(atlas.targets)}.')
+        atlas_sockets = dict.fromkeys(material, next(atlas.sockets()))
+    played, lines = loading.perform(context, sorted(takes), rig=rig,
+                                    options=dict(options, retarget_face=False, atlas_sockets=atlas_sockets))
+    if played != len(takes):
+        notes.extend(lines)
+    return played, atlas_sockets
+
+
 def _build_morph_actions(stage, rows):
     by_actor = {}
     for row in rows:
@@ -529,24 +575,27 @@ def _build_morph_actions(stage, rows):
         rig = stage.actors.get(actor)
         if rig is not None and (not stage.props or
                                 (rig.parent is not None and rig.parent == _exact_anchor(stage, row["target"]))):
-            by_actor.setdefault(actor, set()).add(row["clipSeed"])
-    for actor, seeds in by_actor.items():
+            by_actor.setdefault(actor, {})[row["clipSeed"]] = row
+    for actor, takes in by_actor.items():
         rig = stage.actors.get(actor)
         if rig is None:
             continue
         before = set(bpy.data.actions)
         try:
-            played, lines = loading.perform(stage.context, sorted(seeds), rig=rig,
-                                            options=dict(stage.options, retarget_face=False))
-            if played != len(seeds):
-                stage.notes.extend(lines)
+            _, atlas_sockets = _perform_takes(stage.context, rig, takes, stage.options, stage.notes)
+            if atlas_sockets:
+                tree, sockets = next(iter(atlas_sockets.values()))
+                face_rig.atlas_rest_track(tree, sockets, stage.fps)
         except (ValueError, RuntimeError) as exc:
             stage.notes.append(str(exc))
+            continue
         # Use the statement key, which includes the full path and actor identity.
         for action in bpy.data.actions:
             key = action.get(animation_builder.CLIP_KEY)
-            if action not in before and key in seeds:
+            if action not in before and key in takes:
                 stage.morph_actions[actor, key] = action
+                if key in atlas_sockets:
+                    stage.morph_owners[actor, key] = atlas_sockets[key][0]
 
 
 @realizer("morph")
@@ -559,7 +608,8 @@ def _realize_morph(stage, row):
     if rig is None or action is None:
         stage.unplaced.append(row.get("source") or row.get("status", "morph"))
         return
-    _place_strip(rig, row, action, stage.fps, morph=True)
+    owner = stage.morph_owners.get((actor, row['clipSeed']), rig)
+    _place_strip(owner, row, action, stage.fps, morph=True)
     stage.placed += 1
 
 
@@ -931,12 +981,20 @@ def gate_branches(context, option, last_option):
     them and the stage carried the tag through.
     """
     switched = 0
+    owners = set()
     for obj in context.scene.objects:
         branch = obj.get(BRANCH_KEY)
         if branch:
             obj.hide_viewport = obj.hide_render = branch not in (option, last_option)
             switched += 1
-        animation = obj.animation_data
+        owners.add(obj)
+        if obj.type == 'MESH':
+            for slot in obj.material_slots:
+                tree = slot.material.node_tree if slot.material else None
+                if tree and tree.get('ruri_face_atlas'):
+                    owners.add(tree)
+    for owner in owners:
+        animation = owner.animation_data
         for track in (animation.nla_tracks if animation else []):
             for strip in track.strips:
                 branch = strip.action.get(BRANCH_KEY) if strip.action else None
@@ -1017,6 +1075,14 @@ def _place_strip(rig, row, action, fps, morph=False):
     sample = _action_rate(action, row, fps)
     consumed = max((row["until"] - row["at"]) * (row["speed"] or 1.0) * sample, 1.0 / sample)
     source_start = row["clipIn"] * sample
+    # NLA strips have no ID properties. A shared take can occur both outside a
+    # branch and inside it, so only the gated occurrence gets its own tag.
+    if row['branch'] and not row['muted']:
+        action = action.copy()
+        action.use_fake_user = False
+        if action.slots:
+            action.slots[0].name_display = action.name
+        action[BRANCH_KEY] = row['branch']
     slot = action.slots[0] if len(action.slots) else None
     clip_end = float(action.frame_range[1]) if morph else None
     strip = nla.place_strip(track, action, slot, start, start + span,
@@ -1026,8 +1092,6 @@ def _place_strip(rig, row, action, fps, morph=False):
     # A clip the timeline tags with a branch plays only while that branch is the
     # chosen option, and nothing is chosen until the reader chooses.
     strip.mute = row["muted"] > 0 or row["branch"] != 0
-    if row["branch"]:
-        action[BRANCH_KEY] = row["branch"]
     return strip
 
 

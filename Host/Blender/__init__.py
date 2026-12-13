@@ -276,6 +276,9 @@ class BlenderHost(host_port.Host, host_port.SceneGraph, host_port.Compositor, ho
         from . import rig_identity
         return rig_identity.seed_of(rig)
 
+    def rig_detail(self, rig):
+        return int(rig.get("ruri_detail", 0))
+
     def rig_avatar(self, rig):
         from . import rig_identity
         return rig_identity.avatar_of(rig)

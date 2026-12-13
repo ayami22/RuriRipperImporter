@@ -100,7 +100,7 @@ _CLIPS = {}
 _LINES = {}
 _QUESTS = {}
 
-# What is checked, per (channel, unit), as {container path: cab}. The drawn rows
+# What is checked, per (channel, unit), as {take identity: stated row}. The drawn rows
 # are a WINDOW onto a filtered, capped view of the unit's table, so the checked
 # set cannot live on them: narrowing the filter after checking twenty clips would
 # quietly import whatever happened to still be on screen.
@@ -216,7 +216,7 @@ def _check_clip(seat, ticked):
     checked = _CHECKED.setdefault(_open_selection[0], {})
     container = CLIPS.cell(seat, "container")
     if ticked and CLIPS.cell(seat, "clip"):
-        checked[container] = CLIPS.cell(seat, "cab")
+        checked[container] = CLIPS.view.values(seat.row)
     else:
         checked.pop(container, None)
 
@@ -271,7 +271,7 @@ STORY = Schema("EndfieldStory", """The story browser's whole state.""", (
          "One character at a time: every animation the story plays them through, across "
          "every cutscene and dialogue, plus their own animation library")),
         update="on_view_change"),
-    Field("channel", app_state.ENUM, datasets.CUTSCENE, "Channel", items=(
+    Field("channel", app_state.ENUM, datasets.DIALOG, "Channel", items=(
         (datasets.CUTSCENE, "Cutscene",
          "The game's cutscenes: body, camera and prop animation, split into the shots "
          "the game splits them into"),
@@ -702,7 +702,7 @@ def _select(context, arguments):
         if not row["clip"]:
             continue
         if mode == "ALL" or (mode == "KIND" and row["kind"] == kind):
-            _CHECKED.setdefault(_open_selection[0], {})[row["container"]] = row["cab"]
+            _CHECKED.setdefault(_open_selection[0], {})[row["container"]] = row
     return None
 
 
@@ -720,13 +720,8 @@ def _import_checked(context, arguments):
         return {"CANCELLED"}
 
     by_actor = {}
-    for row in CLIPS.rows():
-        if not row["clip"] or row["container"] not in checked:
-            continue
-        by_actor.setdefault(row["actor"], []).append(row["cab"])
-    for _container, cab in checked.items():
-        if not any(cab in cabs for cabs in by_actor.values()):
-            by_actor.setdefault("", []).append(cab)
+    for row in checked.values():
+        by_actor.setdefault(row["actor"], []).append(row)
 
     built, homeless = projection("stage").land_clips(context, by_actor)
     lines = []
@@ -816,7 +811,7 @@ def _reveal(context, arguments):
     state = state_of(context)
     checked = _checked(state)
     if checked:
-        cab = next(iter(checked.values()))
+        cab = next(iter(checked.values()))["cab"]
     else:
         drawn = CLIPS.rows()
         cab = drawn[0]["cab"] if drawn else ""

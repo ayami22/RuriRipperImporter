@@ -759,6 +759,15 @@ def play(context, rig, clips, options, activate=False):
     landed = {}
     lines = []
     for clip in clips:
+        if clip.key in options.get('atlas_sockets', {}):
+            from . import face_rig
+            tree, sockets = options['atlas_sockets'][clip.key]
+            action, slot = face_rig.atlas_clip(clip, tree, sockets)
+            if activate and not landed:
+                adopt_action(tree, action, slot, scene=context.scene)
+            landed[clip.key] = (action, slot)
+            lines.append(f'{action.name}: {len(clip.channels)} material curve(s)')
+            continue
         action, slot, frames = build_action(clip, rig, maps, options=options,
                                             display_name=clip.name)
         if activate and not landed:

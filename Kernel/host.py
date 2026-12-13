@@ -329,6 +329,10 @@ class Rig(abc.ABC):
         (the face it wears) is asked with. Carried verbatim from the reader back to the reader."""
 
     @abc.abstractmethod
+    def rig_detail(self, rig):
+        """The detail level used when placing the rig's renderers."""
+
+    @abc.abstractmethod
     def rig_avatar(self, rig):
         """The avatar this rig was built with, as the reader stated it, or "" --
         what a muscle-encoded performance is solved against. Carried verbatim from

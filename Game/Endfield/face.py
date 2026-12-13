@@ -80,7 +80,7 @@ reaches on this rig.""", (
     Field("bound", app_state.BOOL, False),
     Field("target_label", app_state.STRING, ""),
     Field("weight", app_state.FLOAT, 0.0, "", "Drive this ctrl directly",
-          subtype=app_state.FACTOR, minimum=-1.0, maximum=1.0,
+          soft_minimum=-1.0, soft_maximum=1.0,
           update="on_driver_weight"),
 ))
 
@@ -166,12 +166,14 @@ def face_table(state):
                 if delta.bone_name:
                     merged.append((delta.bone_name, delta.position, delta.rotation,
                                    delta.scale))
-    return {"base": base, "deltas": deltas, "shape_rule": SHAPE_KEY_RULE}
+    targets = _TABLE["targets"] if _TABLE["rig"] == state.armature_name else []
+    return {"base": base, "deltas": deltas, "shape_rule": SHAPE_KEY_RULE,
+            "material_targets": targets, "defaults": {row["ctrl"]: row["default"] for row in targets}}
 
 
 #: The table last handed over, so the host's binding cache can tell one build from
 #: another by identity. Rebuilt whenever the library or the rig changes.
-_TABLE = {"state": None}
+_TABLE = {"state": None, "rig": "", "targets": []}
 
 
 def table_of(state):
@@ -272,14 +274,16 @@ def apply_weights(state, context, weights):
     if rig is None:
         return
     intensity = state.intensity
+    table = table_of(state)
+    defaults = table["defaults"]
     host_port.current().drive_face(
-        context, rig, table_of(state),
-        {ctrl: weight * intensity for ctrl, weight in weights.items()})
+        context, rig, table,
+        {ctrl: weight if ctrl in defaults else weight * intensity for ctrl, weight in weights.items()})
     # Mirror the applied weights back onto the Drivers list so its sliders show what
     # the face is actually doing. Written through the collection's own record, which
     # does not re-enter the slider's update.
     for row in state.drivers:
-        row["weight"] = weights.get(row.ctrl, 0.0)
+        row["weight"] = weights.get(row.ctrl, defaults.get(row.ctrl, 0.0))
 
 
 def _apply_item(state, context, index):
@@ -358,6 +362,7 @@ def populate_drivers(state, context):
     for ctrl in sorted(channel_of, key=lambda one: ctrl_sort_key(one, bound)):
         row = state.drivers.add()
         row.ctrl = ctrl
+        row["weight"] = table_of(state)["defaults"].get(ctrl, 0.0)
         row.channel = (skeletal_morph.channel_label(channel_of[ctrl])
                        if channel_of[ctrl] else skeletal_morph.ctrl_group(ctrl).title())
         row.bound = ctrl in bound
@@ -433,12 +438,17 @@ def _scan(context, arguments):
             state.character_token = ""
         state.face_morph = ""
     state.armature_name = rig.name
-    state.face_morph = state.face_morph or identity.declared_face_morph(rig.name)
+    host = host_port.current()
+    targets = datasets.morph_material_targets(host.rig_seed(rig), host.rig_detail(rig))
+    _TABLE.update(rig=rig.name, targets=targets)
+    state.face_morph = (targets[0]["declaration"] if targets else
+                        state.face_morph or identity.declared_face_morph(rig.name))
     # An npc rig names its own template, which is the EXACT key its per-line
     # dialogue assets are filed under. Guessing a name fragment instead picks
     # whichever fragment matches most, and for an npc that is its body-type word --
     # scoping the load to every sibling that shares it.
     token = (state.character_token.strip()
+             or (targets[0]["token"] if targets else "")
              or identity.npc_template(rig.name)
              or _suggest_token(rig.name))
     morph_state.discover(token)
@@ -833,5 +843,5 @@ def register():
 
 def unregister():
     host_port.current().unregister_state(STATE)
-    _TABLE["state"] = None
+    _TABLE.update(state=None, rig="", targets=[])
     morph_state.reset()
