@@ -281,7 +281,12 @@ def _curve_points(samples):
     count comes from the list itself: how many a game publishes is that game's."""
     step = 1.0 / max(len(samples) - 1, 1)
     return ";".join("%.6g,%.6g,%s" % (index * step, value, CURVE_HANDLE)
-                    for index, value in enumerate(samples))
+                     for index, value in enumerate(samples))
+
+
+def _collider_origin(collider, rotation):
+    return (mathutils.Vector(collider["local_position"])
+            + rotation @ mathutils.Vector(collider["center"]))
 
 
 def _capsule_ends(collider):
@@ -303,8 +308,7 @@ def _capsule_ends(collider):
     start_length = max(start_length - start_radius, 0.0)
     end_length = max(end_length - end_radius, 0.0)
     rotation = _quaternion(collider["local_rotation"])
-    origin = mathutils.Vector(collider["local_position"]) \
-        + rotation @ mathutils.Vector(collider["center"])
+    origin = _collider_origin(collider, rotation)
     return (origin + rotation @ (axis * start_length),
             origin - rotation @ (axis * end_length))
 
@@ -390,7 +394,8 @@ def _apply(context, rig, reading, bone_names, report):
         if not bone or bone not in rig.data.bones:
             report.missing_bones.add(entry["bone"])
             continue
-        if entry["kind"] != "CAPSULE":
+        shape = entry["kind"]
+        if shape not in {"CAPSULE", "SPHERE"}:
             report.unsupported_colliders.append(entry["index"])
             continue
         basis, origin_gap = _bone_basis(rig, bone, entry)
@@ -400,18 +405,24 @@ def _apply(context, rig, reading, bone_names, report):
         report.worst_bone_gap = max(report.worst_bone_gap, origin_gap)
         if collection is None:
             collection = _collection_for(scene, rig)
-        start_radius, end_radius = _radii(entry)
-        first, second = (basis @ point for point in _capsule_ends(entry))
         base = "%s.%s" % (rig.name, bone)
-        start = _empty(collection, "Capsule.%s.01" % base, 'CIRCLE', start_radius)
-        end = _empty(collection, "Capsule.%s.02" % base, 'CIRCLE', end_radius)
-        for empty, location in ((start, first), (end, second)):
-            _follow_bone(view_layer, empty, rig, bone, location)
+        start_radius, end_radius = _radii(entry)
+        if shape == "CAPSULE":
+            first, second = _capsule_ends(entry)
+            start = _empty(collection, "Capsule.%s.01" % base, 'CIRCLE', start_radius)
+            end = _empty(collection, "Capsule.%s.02" % base, 'CIRCLE', end_radius)
+            _follow_bone(view_layer, end, rig, bone, basis @ second)
+        else:
+            first = _collider_origin(entry, _quaternion(entry["local_rotation"]))
+            start = _empty(collection, "Sphere.%s" % base, 'SPHERE', start_radius)
+            end = None
+        _follow_bone(view_layer, start, rig, bone, basis @ first)
         holder = start.ruri_cloth_physics_collider
         holder.is_collider = True
-        holder.shape = 'CAPSULE'
+        holder.shape = shape
         holder.enabled = True
-        holder.end_object = end
+        if end is not None:
+            holder.end_object = end
         collider_objects[entry["index"]] = start
         report.colliders += 1
 
@@ -496,9 +507,23 @@ def _apply(context, rig, reading, bone_names, report):
         for collider_index in by_config.get(index, ()):
             empty = collider_objects.get(collider_index)
             if empty is not None:
-                config.collider_collision.collider_references.add().object = empty
+                reference = config.collider_collision.collider_references.add()
+                # The name setter registers the object in the scene pool and stores its UID.
+                if hasattr(reference, "collider"):
+                    reference.collider = empty.name
+                else:
+                    reference.object = empty
 
         config.rebuild_pending = True
 
     settings.active_config_index = 0
+    # The scene registry discovers configurations independently of the live switch.
+    world = getattr(scene, CLOTH_ADDON_ATTRIBUTE, None)
+    bodies = getattr(world, "bodies", None)
+    if bodies is not None and settings.configs:
+        body = next((entry for entry in bodies if entry.object == rig), None)
+        if body is None:
+            body = bodies.add()
+            body.object = rig
+        body.collider_collection = collection
     return report
